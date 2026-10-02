@@ -15,6 +15,7 @@
 #include <linux/poll.h>
 #include <linux/spinlock.h>
 #include <linux/uaccess.h>
+#include <linux/timekeeping.h>
 
 #include <plat/dmtimer.h>
 
@@ -171,7 +172,7 @@ static irqreturn_t dmtimer_pps_interrupt(int irq, void* data) {
         irq_status = omap_dm_timer_read_status(self->dmtimer);
 
         // get a system time snapshot and the couter value close to each other.
-        ktime_get_snapshot(&snap);
+        ktime_get_snapshot_id(CLOCK_REALTIME, &snap);
         count = omap_dm_timer_read_counter(self->dmtimer);
         
         last_period = (DM_TIMER_MAX - self->last_reload) + 1;
@@ -189,7 +190,7 @@ static irqreturn_t dmtimer_pps_interrupt(int irq, void* data) {
                 self->latest_event.type = DMTIMER_PPS_TYPE_OVERFLOW;
                 self->latest_event.event_seq = self->sequence;
                 self->latest_event.irq_seq = self->sequence + (count - self->last_reload);
-                self->latest_event.irq_realtime = ktime_to_ns(snap.real);
+                self->latest_event.irq_realtime = ktime_to_ns(snap.systime);
                 spin_unlock_irqrestore(&self->lock, flags);
 
                 __omap_dm_timer_write(self->dmtimer, OMAP_TIMER_LOAD_REG, self->reload, self->dmtimer->posted);
@@ -203,7 +204,7 @@ static irqreturn_t dmtimer_pps_interrupt(int irq, void* data) {
                 spin_lock_irqsave(&self->lock, flags);
                 self->new_events += 1;
                 self->latest_capture_event.type = DMTIMER_PPS_TYPE_CAPTURE;
-                self->latest_capture_event.irq_realtime = ktime_to_ns(snap.real);
+                self->latest_capture_event.irq_realtime = ktime_to_ns(snap.systime);
                 // figure out what the sequences are
                 if(irq_status & OMAP_TIMER_INT_OVERFLOW) {
                         // irq happened with overflow already handled
@@ -340,7 +341,7 @@ static const struct file_operations dmtimer_pps_cdev_fops = {
         .release        = dmtimer_pps_cdev_release,
         .unlocked_ioctl = dmtimer_pps_cdev_ioctl,
         .read           = dmtimer_pps_cdev_read,
-        .llseek         = no_llseek,
+        .llseek         = noop_llseek,
         .poll           = dmtimer_pps_cdev_poll
 };
 
@@ -427,7 +428,7 @@ probe_fail:
         return -EINVAL;
 }
 
-static int dmtimer_pps_remove(struct platform_device *pdev) {
+static void dmtimer_pps_remove(struct platform_device *pdev) {
         struct dmtimer_pps* self = platform_get_drvdata(pdev);
 
         device_destroy(dmtimer_pps_class, MKDEV(MAJOR(dmtimer_pps_chardevs), self->timer_id));
@@ -440,7 +441,6 @@ static int dmtimer_pps_remove(struct platform_device *pdev) {
         }
         omap_dm_timer_free(self->dmtimer);
 
-    return 0;
 }
 
 static const struct of_device_id dmtimer_pps_of_match[] = {
@@ -467,7 +467,7 @@ static int __init dmtimer_pps_init(void)
                 return err;
         }
 
-        dmtimer_pps_class = class_create(THIS_MODULE, "dmtimerpps");
+        dmtimer_pps_class = class_create("dmtimerpps");
         if (IS_ERR(dmtimer_pps_class)) {
                 pr_err("failed to create a sysfs class for dmtimer_pps\n");
                 unregister_chrdev_region(dmtimer_pps_chardevs, DMTIMER_PPS_MAX_SOURCES);
@@ -490,4 +490,4 @@ module_exit(dmtimer_pps_exit);
 
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("Jonathan Herbst <ext_jonathan.herbst@hbkworld.com>");
-MODULE_DESCRIPTION("DMTimer PPS Driver for Linux 4.9");
+MODULE_DESCRIPTION("DMTimer PPS Driver (omap dmtimer, 7.3 compat)");
