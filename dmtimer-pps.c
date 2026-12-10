@@ -3,6 +3,7 @@
 
 #include "dmtimer-pps.h"
 
+#include <clocksource/timer-ti-dm.h>
 #include <linux/cdev.h>
 #include <linux/clk.h>
 #include <linux/interrupt.h>
@@ -10,14 +11,13 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/of_platform.h>
+#include <linux/platform_data/dmtimer-omap.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
 #include <linux/poll.h>
 #include <linux/spinlock.h>
 #include <linux/uaccess.h>
 #include <linux/timekeeping.h>
-
-#include <plat/dmtimer.h>
 
 // supposedly you need to start the timer with this to get it to work properly
 #define DM_TIMER_LOAD_MIN 0xfffffffe
@@ -31,6 +31,7 @@ static struct class *dmtimer_pps_class = NULL;
 struct dmtimer_pps {
 	struct platform_device *pdev;
 	struct omap_dm_timer *dmtimer;
+	const struct omap_dm_timer_ops *dmtimer_ops;
 	struct platform_device *dmtimer_pdev;
 	struct cdev cdev;
 	struct device* cdev_dev;
@@ -53,33 +54,28 @@ struct dmtimer_pps {
 
 static int dmtimer_pps_set_params(struct dmtimer_pps *self, struct dmtimer_pps_params* params)
 {
-	u32 l;
+	unsigned int value, mask;
 
 	pr_info("dmtimer pps: set_params mode(%d), period(%u), adjust(%u)\n", params->mode, params->period, params->adjust);
 
 	spin_lock_irq(&self->lock);
 
 	if(params->mode != self->params.mode) {
-		l = self->dmtimer->context.tclr;
-		l &= ~(OMAP_TIMER_CTRL_GPOCFG | OMAP_TIMER_CTRL_TCM_BOTHEDGES);
+		mask = OMAP_TIMER_CTRL_GPOCFG | OMAP_TIMER_CTRL_TCM_BOTHEDGES;
 
 		switch(params->mode) {
 		case DMTIMER_PPS_MODE_INPUT_CAPTURE_RISING:
-			l |= OMAP_TIMER_CTRL_GPOCFG;
-			l |= OMAP_TIMER_CTRL_TCM_LOWTOHIGH;
+			value = OMAP_TIMER_CTRL_GPOCFG | OMAP_TIMER_CTRL_TCM_LOWTOHIGH;
 			break;
 		case DMTIMER_PPS_MODE_INPUT_CAPTURE_FALLING:
-			l |= OMAP_TIMER_CTRL_GPOCFG;
-			l |= OMAP_TIMER_CTRL_TCM_HIGHTOLOW;
+			value = OMAP_TIMER_CTRL_GPOCFG | OMAP_TIMER_CTRL_TCM_HIGHTOLOW;
 			break;
 		// setup as output by default.
 		}
-		l |= OMAP_TIMER_CTRL_ST;
-		
-		__omap_dm_timer_write(self->dmtimer, OMAP_TIMER_CTRL_REG, l, self->dmtimer->posted);
+
+		self->dmtimer_ops->set_ctrl(self->dmtimer, value, mask);
 
 		// Save the context
-		self->dmtimer->context.tclr = l;
 		self->params.mode = params->mode;
 	}
 
@@ -94,15 +90,13 @@ static int dmtimer_pps_set_params(struct dmtimer_pps *self, struct dmtimer_pps_p
 static int dmtimer_pps_start(struct dmtimer_pps *self)
 {
 	struct clk *dmtimer_clk = NULL;
-	u32 l, imask;
+	unsigned int value, mask;
 
 	// make sure the timer is stopped
-	if (pm_runtime_active(&self->dmtimer_pdev->dev)) {
-		omap_dm_timer_stop(self->dmtimer);
-	}
+	self->dmtimer_ops->stop(self->dmtimer);
 
-	omap_dm_timer_set_source(self->dmtimer, OMAP_TIMER_SRC_SYS_CLK);
-	dmtimer_clk = omap_dm_timer_get_fclk(self->dmtimer);
+	self->dmtimer_ops->set_source(self->dmtimer, OMAP_TIMER_SRC_SYS_CLK);
+	dmtimer_clk = self->dmtimer_ops->get_fclk(self->dmtimer);
 	if(!dmtimer_clk) {
 		pr_err("dmtimer-pps: couldn't get dmtimer fclk");
 		return -EINVAL;
@@ -120,32 +114,26 @@ static int dmtimer_pps_start(struct dmtimer_pps *self)
 	self->match = (DM_TIMER_MAX - self->frequency / 2) + 1;
 
 	// turn the timer on (not started yet)
-	omap_dm_timer_enable(self->dmtimer);
-	__omap_dm_timer_write(self->dmtimer, OMAP_TIMER_LOAD_REG, self->reload, self->dmtimer->posted);
-	self->dmtimer->context.tldr = self->reload;
-	__omap_dm_timer_write(self->dmtimer, OMAP_TIMER_MATCH_REG, self->match, self->dmtimer->posted);
-	self->dmtimer->context.tmar = self->match;
-	__omap_dm_timer_write(self->dmtimer, OMAP_TIMER_COUNTER_REG, DM_TIMER_LOAD_MIN, self->dmtimer->posted);
-	self->dmtimer->context.tcrr = DM_TIMER_LOAD_MIN;
+	self->dmtimer_ops->enable(self->dmtimer);
+	self->dmtimer_ops->set_load(self->dmtimer, self->reload);
+	self->dmtimer_ops->set_match(self->dmtimer, false, self->match);
+	self->dmtimer_ops->write_counter(self->dmtimer, DM_TIMER_LOAD_MIN);
 
 	// setup the configuration and load the timer
-	l = __omap_dm_timer_read(self->dmtimer, OMAP_TIMER_CTRL_REG, self->dmtimer->posted);
-	l = 0;
-	l |= OMAP_TIMER_CTRL_GPOCFG; // set the timer pin as an input
-	l |= OMAP_TIMER_CTRL_PT; // toggle the output pin, instead of pulsing it
-	l |= OMAP_TIMER_TRIGGER_OVERFLOW_AND_COMPARE << 10; // toggle on overflow and match
-	l |= OMAP_TIMER_CTRL_TCM_LOWTOHIGH; // capture on rising edge
-	l |= OMAP_TIMER_CTRL_CE; // enable compare mode
-	l |= OMAP_TIMER_CTRL_AR; // enable auto reload
-	l |= OMAP_TIMER_CTRL_ST; // start the timer
-	__omap_dm_timer_write(self->dmtimer, OMAP_TIMER_CTRL_REG, l, self->dmtimer->posted);
-	self->dmtimer->context.tclr = l;
+	mask = ~OMAP_TIMER_CTRL_ST;
+	value = 0;
+	value |= OMAP_TIMER_CTRL_GPOCFG; // set the timer pin as an input
+	value |= OMAP_TIMER_CTRL_PT; // toggle the output pin, instead of pulsing it
+	value |= OMAP_TIMER_TRIGGER_OVERFLOW_AND_COMPARE << 10; // toggle on overflow and match
+	value |= OMAP_TIMER_CTRL_TCM_LOWTOHIGH; // capture on rising edge
+	value |= OMAP_TIMER_CTRL_CE; // enable compare mode
+	value |= OMAP_TIMER_CTRL_AR; // enable auto reload
+	self->dmtimer_ops->set_ctrl(self->dmtimer, value, mask);
+	self->dmtimer_ops->start(self->dmtimer);
 
 	// enable the interrupts
-	imask = OMAP_TIMER_INT_CAPTURE | OMAP_TIMER_INT_OVERFLOW;
-	__omap_dm_timer_int_enable(self->dmtimer, imask);
-	self->dmtimer->context.tier = imask;
-	self->dmtimer->context.twer = imask;
+	mask = OMAP_TIMER_INT_CAPTURE | OMAP_TIMER_INT_OVERFLOW;
+	self->dmtimer_ops->set_int_enable(self->dmtimer, mask);
 
 	return 0;
 }
@@ -163,17 +151,14 @@ static irqreturn_t dmtimer_pps_interrupt(int irq, void* data) {
 	if (unlikely(!self->dmtimer)) {
 		panic("%s no dmtimer in interrupt", self->timer_name);
 	}
-	if (unlikely(pm_runtime_suspended(&self->dmtimer->pdev->dev))) {
-		panic("%s suspended in interrupt", self->timer_name);
-	}
 
 	// get all the irq flags so we can handle them accordingly
 	// this comes before taking the snapshot so we never have a count from before the overflow for overflow interrupt
-	irq_status = omap_dm_timer_read_status(self->dmtimer);
+	irq_status = self->dmtimer_ops->read_status(self->dmtimer);
 
 	// get a system time snapshot and the couter value close to each other.
-	ktime_get_snapshot_id(CLOCK_REALTIME, &snap);
-	count = omap_dm_timer_read_counter(self->dmtimer);
+	ktime_get_snapshot(&snap);
+	count = self->dmtimer_ops->read_counter(self->dmtimer);
 	
 	last_period = (DM_TIMER_MAX - self->last_reload) + 1;
 	period = (DM_TIMER_MAX - self->reload) + 1;
@@ -190,21 +175,21 @@ static irqreturn_t dmtimer_pps_interrupt(int irq, void* data) {
 		self->latest_event.type = DMTIMER_PPS_TYPE_OVERFLOW;
 		self->latest_event.event_seq = self->sequence;
 		self->latest_event.irq_seq = self->sequence + (count - self->last_reload);
-		self->latest_event.irq_realtime = ktime_to_ns(snap.systime);
+		self->latest_event.irq_realtime = ktime_to_ns(snap.real);
 		spin_unlock_irqrestore(&self->lock, flags);
 
-		__omap_dm_timer_write(self->dmtimer, OMAP_TIMER_LOAD_REG, self->reload, self->dmtimer->posted);
-		__omap_dm_timer_write(self->dmtimer, OMAP_TIMER_MATCH_REG, self->match, self->dmtimer->posted);
+		self->dmtimer_ops->set_load(self->dmtimer, self->reload);
+		self->dmtimer_ops->set_match(self->dmtimer, true, self->match);
 
 		wake_up_interruptible_all(&self->queue);
 	}
 	if(irq_status & OMAP_TIMER_INT_CAPTURE) {
-		capture = __omap_dm_timer_read(self->dmtimer, OMAP_TIMER_CAPTURE_REG, self->dmtimer->posted);
+		capture = self->dmtimer_ops->read_capture(self->dmtimer, 0);
 		
 		spin_lock_irqsave(&self->lock, flags);
 		self->new_events += 1;
 		self->latest_capture_event.type = DMTIMER_PPS_TYPE_CAPTURE;
-		self->latest_capture_event.irq_realtime = ktime_to_ns(snap.systime);
+		self->latest_capture_event.irq_realtime = ktime_to_ns(snap.real);
 		// figure out what the sequences are
 		if(irq_status & OMAP_TIMER_INT_OVERFLOW) {
 			// irq happened with overflow already handled
@@ -233,7 +218,7 @@ static irqreturn_t dmtimer_pps_interrupt(int irq, void* data) {
 		wake_up_interruptible_all(&self->queue);
 	}
 
-	__omap_dm_timer_write_status(self->dmtimer, irq_status);
+	self->dmtimer_ops->write_status(self->dmtimer, irq_status);
 
 	return IRQ_HANDLED;
 
@@ -321,7 +306,7 @@ static ssize_t dmtimer_pps_cdev_read(struct file *file, char __user *buf, size_t
 	}
 }
 
-unsigned int dmtimer_pps_cdev_poll(struct file *file, struct poll_table_struct *wait)
+static unsigned int dmtimer_pps_cdev_poll(struct file *file, struct poll_table_struct *wait)
 {
 	struct dmtimer_pps *self = file->private_data;
 
@@ -348,8 +333,10 @@ static const struct file_operations dmtimer_pps_cdev_fops = {
 static int dmtimer_pps_probe(struct platform_device *pdev) {
 	struct device_node *dn = pdev->dev.of_node;
 	struct device_node *timer_dn = NULL;
+	struct dmtimer_platform_data *timer_pdata = NULL;
 	struct dmtimer_pps *self = NULL;
 	dev_t chardev;
+	int ret = 0;
 
 	self = devm_kzalloc(&pdev->dev, sizeof(struct dmtimer_pps), GFP_KERNEL);
 	if (!self) {
@@ -360,28 +347,61 @@ static int dmtimer_pps_probe(struct platform_device *pdev) {
 
 	timer_dn = of_parse_phandle(dn, "ti,timers", 0);
 	if(!timer_dn) {
-		pr_err("dmtimer_pps: failed to find the timer\n");
-		return -EINVAL;
+		dev_err(&pdev->dev, "failed to find the timer\n");
+		return -ENODEV;
 	}
 
 	self->dmtimer_pdev = of_find_device_by_node(timer_dn);
 	if(!self->dmtimer_pdev) {
-		pr_err("dmtimer_pps: couldn't find the timer pdev\n");
+		dev_err(&pdev->dev, "couldn't find the timer pdev\n");
+		ret = -ENODEV;
 		goto probe_fail;
 	}
 
-	self->dmtimer = omap_dm_timer_request_by_node(timer_dn);
+	timer_pdata = dev_get_platdata(&self->dmtimer_pdev->dev);
+	if (!timer_pdata) {
+		dev_dbg(&pdev->dev,
+			 "dmtimer pdata structure NULL, deferring probe\n");
+		ret = -EPROBE_DEFER;
+		goto probe_fail;
+	}
+	self->dmtimer_ops = timer_pdata->timer_ops;
+
+	if (!self->dmtimer_ops || !self->dmtimer_ops->request_by_node ||
+	    !self->dmtimer_ops->free ||
+	    !self->dmtimer_ops->enable ||
+	    !self->dmtimer_ops->disable ||
+	    !self->dmtimer_ops->get_irq ||
+	    !self->dmtimer_ops->set_int_enable ||
+	    !self->dmtimer_ops->set_int_disable ||
+	    !self->dmtimer_ops->get_fclk ||
+	    !self->dmtimer_ops->start ||
+	    !self->dmtimer_ops->stop ||
+	    !self->dmtimer_ops->set_load ||
+	    !self->dmtimer_ops->set_match ||
+	    !self->dmtimer_ops->set_pwm ||
+	    !self->dmtimer_ops->get_pwm_status ||
+	    !self->dmtimer_ops->set_prescaler ||
+	    !self->dmtimer_ops->set_ctrl ||
+	    !self->dmtimer_ops->write_counter) {
+		dev_err(&pdev->dev, "Incomplete dmtimer pdata structure\n");
+		ret = -EINVAL;
+		goto probe_fail;
+	}
+
+	self->dmtimer = self->dmtimer_ops->request_by_node(timer_dn);
 	if(!self->dmtimer) {
-		pr_err("dmtimer_pps: couldn't find the dmtimer from the platform\n");
+		dev_err(&pdev->dev, "couldn't find the dmtimer from the platform\n");
+		ret = -EPROBE_DEFER;
 		goto probe_fail;
 	}
 
 	if(0 != of_property_read_string_index(timer_dn, "ti,hwmods", 0, &self->timer_name)) {
-		pr_err("dmtimer_pps: the timer obj doesn't have \"ti,hwmods\"\n");
+		dev_err(&pdev->dev, "the timer obj doesn't have \"ti,hwmods\"\n");
 		goto probe_fail;
 	}
 	if(sscanf(self->timer_name, "timer%d", &self->timer_id) < 1) {
-		pr_err("dmtimer_pps: unable to parse the timer_name %s\n", self->timer_name);
+		dev_err(&pdev->dev, "unable to parse the timer_name %s\n", self->timer_name);
 		goto probe_fail;
 	}
 
@@ -393,7 +413,7 @@ static int dmtimer_pps_probe(struct platform_device *pdev) {
 	cdev_init(&self->cdev, &dmtimer_pps_cdev_fops);
 	self->cdev.owner = THIS_MODULE;
 	if(0 != cdev_add(&self->cdev, chardev, 1)) {
-		pr_err("dmtimer_pps: unable to add the cdev\n");
+		dev_err(&pdev->dev, "unable to add the cdev\n");
 		goto probe_fail;
 	}
 	self->cdev_dev = device_create(dmtimer_pps_class, NULL, chardev, self, "dmtimer%d", self->timer_id);
@@ -403,13 +423,14 @@ static int dmtimer_pps_probe(struct platform_device *pdev) {
 	}
 
 	// register the irq
-	self->irq = omap_dm_timer_get_irq(self->dmtimer);
+	self->irq = self->dmtimer_ops->get_irq(self->dmtimer);
 	if(devm_request_irq(&pdev->dev, self->irq, dmtimer_pps_interrupt, IRQF_TIMER, self->timer_name, self) < 0) {
 		dev_err(&pdev->dev, "failed to request the irq for %s\n", self->timer_name);
 		goto probe_fail;
 	}
 
 	if(0 == dmtimer_pps_start(self)) {
+		of_node_put(timer_dn);
 		platform_set_drvdata(pdev, self);
 		return 0;
 	}
@@ -422,10 +443,16 @@ probe_fail:
 
 	// we failed the initialization, free what we need to
 	if(self->dmtimer) {
-		omap_dm_timer_free(self->dmtimer);
+		self->dmtimer_ops->free(self->dmtimer);
 	}
 
-	return -EINVAL;
+	if(self->dmtimer_pdev) {
+		put_device(&self->dmtimer_pdev->dev);
+	}
+
+	of_node_put(timer_dn);
+
+	return ret;
 }
 
 static void dmtimer_pps_remove(struct platform_device *pdev) {
@@ -436,11 +463,12 @@ static void dmtimer_pps_remove(struct platform_device *pdev) {
 
 	// handle removing the timer
 	if (pm_runtime_active(&self->dmtimer_pdev->dev)) {
-		omap_dm_timer_stop(self->dmtimer);
-		omap_dm_timer_set_int_disable(self->dmtimer, OMAP_TIMER_INT_CAPTURE | OMAP_TIMER_INT_OVERFLOW | OMAP_TIMER_INT_MATCH);
+		self->dmtimer_ops->stop(self->dmtimer);
+		self->dmtimer_ops->set_int_disable(self->dmtimer, OMAP_TIMER_INT_CAPTURE | OMAP_TIMER_INT_OVERFLOW | OMAP_TIMER_INT_MATCH);
 	}
-	omap_dm_timer_free(self->dmtimer);
+	self->dmtimer_ops->free(self->dmtimer);
 
+	put_device(&self->dmtimer_pdev->dev);
 }
 
 static const struct of_device_id dmtimer_pps_of_match[] = {
