@@ -398,10 +398,12 @@ static int dmtimer_pps_probe(struct platform_device *pdev) {
 
 	if(0 != of_property_read_string_index(timer_dn, "ti,hwmods", 0, &self->timer_name)) {
 		dev_err(&pdev->dev, "the timer obj doesn't have \"ti,hwmods\"\n");
+		ret = -ENODEV;
 		goto probe_fail;
 	}
 	if(sscanf(self->timer_name, "timer%d", &self->timer_id) < 1) {
 		dev_err(&pdev->dev, "unable to parse the timer_name %s\n", self->timer_name);
+		ret = -ENODEV;
 		goto probe_fail;
 	}
 
@@ -414,11 +416,14 @@ static int dmtimer_pps_probe(struct platform_device *pdev) {
 	self->cdev.owner = THIS_MODULE;
 	if(0 != cdev_add(&self->cdev, chardev, 1)) {
 		dev_err(&pdev->dev, "unable to add the cdev\n");
+		ret = -ENODEV;
 		goto probe_fail;
 	}
 	self->cdev_dev = device_create(dmtimer_pps_class, NULL, chardev, self, "dmtimer%d", self->timer_id);
 	if (IS_ERR(self->cdev_dev)) {
+		dev_err(&pdev->dev, "failed to create the character device\n");
 		cdev_del(&self->cdev);
+		ret = -ENODEV;
 		goto probe_fail;
 	}
 
@@ -426,6 +431,7 @@ static int dmtimer_pps_probe(struct platform_device *pdev) {
 	self->irq = self->dmtimer_ops->get_irq(self->dmtimer);
 	if(devm_request_irq(&pdev->dev, self->irq, dmtimer_pps_interrupt, IRQF_TIMER, self->timer_name, self) < 0) {
 		dev_err(&pdev->dev, "failed to request the irq for %s\n", self->timer_name);
+		ret = -ENODEV;
 		goto probe_fail;
 	}
 
@@ -436,7 +442,7 @@ static int dmtimer_pps_probe(struct platform_device *pdev) {
 	}
 
 probe_fail:
-	if(!(IS_ERR(self->cdev_dev))) {
+	if(self->cdev_dev) {
 		device_destroy(dmtimer_pps_class, chardev);
 		cdev_del(&self->cdev);
 	}
