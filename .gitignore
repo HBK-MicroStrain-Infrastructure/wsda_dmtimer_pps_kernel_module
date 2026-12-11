@@ -2,7 +2,7 @@
 *.cmd
 *.ko
 *.o
-*.mod.*
+*.mod*
 *.d
 Module.symvers
 modules.order
