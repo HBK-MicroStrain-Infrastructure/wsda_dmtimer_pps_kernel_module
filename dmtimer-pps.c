@@ -35,7 +35,7 @@ struct dmtimer_pps {
 	struct platform_device *dmtimer_pdev;
 	struct cdev cdev;
 	struct device* cdev_dev;
-	int timer_id;
+	u32 timer_id;
 	const char *timer_name;
 	int irq;
 	spinlock_t lock;
@@ -56,7 +56,7 @@ static int dmtimer_pps_set_params(struct dmtimer_pps *self, struct dmtimer_pps_p
 {
 	unsigned int value, mask;
 
-	pr_info("dmtimer pps: set_params mode(%d), period(%u), adjust(%u)\n", params->mode, params->period, params->adjust);
+	pr_debug("dmtimer pps: set_params mode(%d), period(%u), adjust(%u)\n", params->mode, params->period, params->adjust);
 
 	spin_lock_irq(&self->lock);
 
@@ -92,6 +92,9 @@ static int dmtimer_pps_start(struct dmtimer_pps *self)
 	struct clk *dmtimer_clk = NULL;
 	unsigned int value, mask;
 
+	// turn the timer on (not started yet)
+	self->dmtimer_ops->enable(self->dmtimer);
+
 	// make sure the timer is stopped
 	self->dmtimer_ops->stop(self->dmtimer);
 
@@ -113,8 +116,6 @@ static int dmtimer_pps_start(struct dmtimer_pps *self)
 	self->reload = (DM_TIMER_MAX - self->frequency) + 1;
 	self->match = (DM_TIMER_MAX - self->frequency / 2) + 1;
 
-	// turn the timer on (not started yet)
-	self->dmtimer_ops->enable(self->dmtimer);
 	self->dmtimer_ops->set_load(self->dmtimer, self->reload);
 	self->dmtimer_ops->set_match(self->dmtimer, false, self->match);
 	self->dmtimer_ops->write_counter(self->dmtimer, DM_TIMER_LOAD_MIN);
@@ -351,6 +352,12 @@ static int dmtimer_pps_probe(struct platform_device *pdev) {
 		return -ENODEV;
 	}
 
+	if(0 != of_property_read_u32(dn, "id", &self->timer_id)) {
+		dev_err(&pdev->dev, "the dmtimer doesn't have \"id\"\n");
+		ret = -ENODEV;
+		goto probe_fail;
+	}
+
 	self->dmtimer_pdev = of_find_device_by_node(timer_dn);
 	if(!self->dmtimer_pdev) {
 		dev_err(&pdev->dev, "couldn't find the timer pdev\n");
@@ -393,17 +400,6 @@ static int dmtimer_pps_probe(struct platform_device *pdev) {
 	if(!self->dmtimer) {
 		dev_err(&pdev->dev, "couldn't find the dmtimer from the platform\n");
 		ret = -EPROBE_DEFER;
-		goto probe_fail;
-	}
-
-	if(0 != of_property_read_string_index(timer_dn, "ti,hwmods", 0, &self->timer_name)) {
-		dev_err(&pdev->dev, "the timer obj doesn't have \"ti,hwmods\"\n");
-		ret = -ENODEV;
-		goto probe_fail;
-	}
-	if(sscanf(self->timer_name, "timer%d", &self->timer_id) < 1) {
-		dev_err(&pdev->dev, "unable to parse the timer_name %s\n", self->timer_name);
-		ret = -ENODEV;
 		goto probe_fail;
 	}
 
